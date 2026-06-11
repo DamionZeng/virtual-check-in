@@ -1,7 +1,9 @@
 package com.example.virtualcheckin.ui.map
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -196,6 +198,19 @@ fun MapScreen(
                     mockMarker = null
                 } else {
                     targetLocation?.let { loc ->
+                        // Check SYSTEM_ALERT_WINDOW permission (required for floating overlay)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                            !Settings.canDrawOverlays(context)
+                        ) {
+                            // Launch system settings to request overlay permission
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                            context.startActivity(intent)
+                            return@FloatingActionButton
+                        }
+
                         val intent = Intent(context, MockLocationService::class.java).apply {
                             putExtra("lat", loc.latitude)
                             putExtra("lng", loc.longitude)

@@ -31,6 +31,10 @@ if (localPropertiesFile.exists()) {
     localProperties.load(localPropertiesFile.inputStream())
 }
 val amapKey: String = localProperties.getProperty("AMAP_KEY") ?: ""
+val keystorePath: String = localProperties.getProperty("KEYSTORE_PATH") ?: ""
+val keystorePassword: String = localProperties.getProperty("KEYSTORE_PASSWORD") ?: ""
+val keyAlias: String = localProperties.getProperty("KEY_ALIAS") ?: ""
+val keyPassword: String = localProperties.getProperty("KEY_PASSWORD") ?: ""
 
 android {
     namespace = "com.example.virtualcheckin"
@@ -51,8 +55,29 @@ android {
         }
     }
 
+    // Signing config: credentials are read from local.properties (gitignored, never committed)
+    val ksFile = rootProject.file(keystorePath)
+    val ksPwd = keystorePassword
+    val ksAlias = keyAlias
+    val kPwd = keyPassword
+
+    if (ksFile.exists() && ksPwd.isNotBlank() && ksAlias.isNotBlank() && kPwd.isNotBlank()) {
+        signingConfigs {
+            create("release") {
+                storeFile = ksFile
+                storePassword = ksPwd
+                keyAlias = ksAlias
+                keyPassword = kPwd
+            }
+        }
+    }
+
     buildTypes {
         getByName("release") {
+            val releaseSigning = signingConfigs.findByName("release")
+            if (releaseSigning != null) {
+                signingConfig = releaseSigning
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
