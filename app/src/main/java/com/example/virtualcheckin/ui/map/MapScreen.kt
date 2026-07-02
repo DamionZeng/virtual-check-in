@@ -127,6 +127,9 @@ fun MapScreen(
     var isSearchFocused by remember { mutableStateOf(false) }
     var searchHistory by remember { mutableStateOf(SearchHistory.get(context)) }
     var showMockAppDialog by remember { mutableStateOf(false) }
+    // 搜索请求 token：每次发起搜索递增，回调里比对以忽略过期结果，
+    // 避免用户清空输入后旧结果覆盖历史记录的显示。
+    var searchToken by remember { mutableStateOf(0) }
 
     // 观察 Service 注入状态：INJECTING 时显示 loading，FAILED 时提示并回滚
     val mockStatus by MockState.status.collectAsState()
@@ -143,6 +146,7 @@ fun MapScreen(
     // 搜索 POI
     val searchPoi = { query: String ->
         if (query.isNotEmpty()) {
+            val currentToken = ++searchToken
             val poiQuery = PoiSearch.Query(query, "", "")
             poiQuery.pageSize = 10
             val poiSearch = PoiSearch(context, poiQuery)
@@ -150,6 +154,8 @@ fun MapScreen(
                 override fun onPoiSearched(result: PoiResult?, errorCode: Int) {
                     // PoiSearch 回调在后台线程，切到主线程更新 Compose 状态
                     Handler(Looper.getMainLooper()).post {
+                        // 忽略过期结果：用户可能已清空输入，旧结果不应覆盖历史记录
+                        if (currentToken != searchToken) return@post
                         if (errorCode == 1000 && result != null) {
                             searchResults = result.pois ?: emptyList()
                             showDropdown = searchResults.isNotEmpty()
@@ -163,6 +169,8 @@ fun MapScreen(
             })
             poiSearch.searchPOIAsyn()
         } else {
+            // 清空输入：使进行中的搜索失效，清空结果，显示历史记录
+            searchToken++
             searchResults = emptyList()
             showDropdown = false
         }
@@ -183,7 +191,6 @@ fun MapScreen(
         searchHistory = SearchHistory.get(context)
         searchText = poi.title
         showDropdown = false
-        isSearchFocused = false
     }
 
     // 地图生命周期
@@ -324,8 +331,9 @@ fun MapScreen(
             }
 
             // 下拉区域：搜索结果 或 搜索历史
+            // 只要搜索框为空且有历史记录就显示历史；有搜索结果时优先显示结果
             val showResults = showDropdown && searchResults.isNotEmpty()
-            val showHistory = isSearchFocused && searchText.isEmpty() && searchHistory.isNotEmpty()
+            val showHistory = !showResults && searchText.isEmpty() && searchHistory.isNotEmpty()
 
             if (showResults || showHistory) {
                 Surface(
