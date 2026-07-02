@@ -155,6 +155,7 @@ class MockLocationService : Service() {
 
     private fun startMocking(lat: Double, lng: Double) {
         Log.i(tag, "startMocking: gcj02($lat,$lng)")
+        MockState.setInjecting()
         val (wgsLat, wgsLng) = CoordinateConverter.gcj02ToWgs84(lat, lng)
         Log.i(tag, "startMocking: wgs84($wgsLat,$wgsLng)")
 
@@ -183,7 +184,8 @@ class MockLocationService : Service() {
         try {
             enableProvider(LocationManager.GPS_PROVIDER)
             enableProvider(LocationManager.NETWORK_PROVIDER)
-            enableProvider(LocationManager.PASSIVE_PROVIDER)
+            // 注：不 enable PASSIVE_PROVIDER，它是被动接收其他 provider 位置的，
+            // 不需要主动注入。主动给 passive 注入会报 IllegalArgumentException。
 
             registerPassiveListener()
             showFloatingOverlay()
@@ -193,6 +195,7 @@ class MockLocationService : Service() {
             isMocking = true
             injectCount = 0
             Log.i(tag, "startMocking: SUCCESS, mock 已启动，开始周期注入")
+            MockState.setActive()
 
             // Single-threaded injection on the main looper. The previous design
             // ran two concurrent injection tasks (main + background) that raced
@@ -202,6 +205,7 @@ class MockLocationService : Service() {
         } catch (e: SecurityException) {
             Log.e(tag, "startMocking: SecurityException — 未选择模拟位置应用！${e.message}")
             isMocking = false
+            MockState.setFailed()
         }
     }
 
@@ -395,10 +399,10 @@ class MockLocationService : Service() {
     private fun injectInitialMockLocations() {
         // Inject a few times to establish the position quickly so apps
         // requesting an immediate fix see a fresh mock location.
+        // 只注入 GPS 和 Network，Passive 是被动接收的不需要主动注入。
         repeat(3) {
             injectLocation(LocationManager.GPS_PROVIDER, gpsLat, gpsLng)
             injectLocation(LocationManager.NETWORK_PROVIDER, netLat, netLng)
-            injectLocation(LocationManager.PASSIVE_PROVIDER, passiveLat, passiveLng)
         }
     }
 
@@ -406,7 +410,6 @@ class MockLocationService : Service() {
         applyJitter()
         injectLocation(LocationManager.GPS_PROVIDER, gpsLat, gpsLng)
         injectLocation(LocationManager.NETWORK_PROVIDER, netLat, netLng)
-        injectLocation(LocationManager.PASSIVE_PROVIDER, passiveLat, passiveLng)
     }
 
     /**
@@ -495,13 +498,15 @@ class MockLocationService : Service() {
     private fun stopMocking() {
         Log.i(tag, "stopMocking: 停止 mock，共注入 $injectCount 次")
         isMocking = false
+        MockState.setIdle()
         handler.removeCallbacks(mockTask)
 
         unregisterPassiveListener()
         hideFloatingOverlay()
 
         // 彻底移除 test provider，避免残留状态污染下次启动
-        listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER).forEach { p ->
+        // 只清理 GPS 和 Network（Passive 未主动 enable）
+        listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER).forEach { p ->
             try { locationManager.setTestProviderEnabled(p, false) } catch (_: Exception) {}
             try { locationManager.removeTestProvider(p) } catch (_: Exception) {}
         }
@@ -509,7 +514,6 @@ class MockLocationService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             clearProviderState(LocationManager.GPS_PROVIDER)
             clearProviderState(LocationManager.NETWORK_PROVIDER)
-            clearProviderState(LocationManager.PASSIVE_PROVIDER)
         }
 
         try {

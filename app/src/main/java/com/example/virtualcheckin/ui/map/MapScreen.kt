@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -45,6 +46,8 @@ import com.amap.api.services.core.PoiItem
 import com.amap.api.services.poisearch.PoiResult
 import com.amap.api.services.poisearch.PoiSearch
 import com.example.virtualcheckin.service.MockLocationService
+import com.example.virtualcheckin.service.MockState
+import com.example.virtualcheckin.service.MockStatus
 
 // ---- 搜索历史工具（SharedPreferences 持久化） ----
 private object SearchHistory {
@@ -117,7 +120,6 @@ fun MapScreen(
     var aMap by remember { mutableStateOf<AMap?>(null) }
     var targetLocation by remember { mutableStateOf<LatLng?>(null) }
     var targetMarker by remember { mutableStateOf<Marker?>(null) }
-    var mockMarker by remember { mutableStateOf<Marker?>(null) }
     var isStarted by rememberSaveable { mutableStateOf(false) }
     var searchText by rememberSaveable { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<PoiItem>>(emptyList()) }
@@ -125,6 +127,18 @@ fun MapScreen(
     var isSearchFocused by remember { mutableStateOf(false) }
     var searchHistory by remember { mutableStateOf(SearchHistory.get(context)) }
     var showMockAppDialog by remember { mutableStateOf(false) }
+
+    // 观察 Service 注入状态：INJECTING 时显示 loading，FAILED 时提示并回滚
+    val mockStatus by MockState.status.collectAsState()
+    val isLoading = mockStatus == MockStatus.INJECTING
+
+    // 注入失败时回滚 isStarted 并提示
+    LaunchedEffect(mockStatus) {
+        if (mockStatus == MockStatus.FAILED) {
+            isStarted = false
+            showMockAppDialog = true
+        }
+    }
 
     // 搜索 POI
     val searchPoi = { query: String ->
@@ -180,10 +194,10 @@ fun MapScreen(
         }
     }
 
-    // 定位样式：LOCATION_TYPE_LOCATE 会自动将地图移动到当前位置
+    // 定位样式：LOCATION_TYPE_LOCATION_ROTATE 显示带方向箭头的蓝点，会跟随设备转向旋转
     val myLocationStyle = remember {
         MyLocationStyle().apply {
-            myLocationType(MyLocationStyle.LOCATION_TYPE_LOCATE)
+            myLocationType(MyLocationStyle.LOCATION_TYPE_LOCATION_ROTATE)
             interval(2000)
         }
     }
@@ -208,28 +222,20 @@ fun MapScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // 启动 mock 时关闭高德自带定位（高德 SDK 会拒绝 isFromMockProvider=true 的定位），
-    // 改为手动 marker 显示模拟位置；停止 mock 时恢复高德定位。
+    // 启动 mock 时保持原生"我的位置"蓝点图层开启（带方向箭头，跟随设备转向），
+    // 让高德 SDK 接收 mock 位置并显示蓝点在目标位置；停止 mock 时恢复默认定位。
     LaunchedEffect(isStarted) {
         aMap?.let { map ->
             if (isStarted) {
-                // 关闭 SDK 自带定位，避免图标回到真实位置
-                map.isMyLocationEnabled = false
                 targetLocation?.let { loc ->
                     // 移动相机到模拟目标位置
                     map.animateCamera(CameraUpdateFactory.newLatLngZoom(loc, 17f))
-                    // 添加模拟位置 marker
-                    mockMarker?.remove()
-                    mockMarker = map.addMarker(
-                        MarkerOptions()
-                            .position(loc)
-                            .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_BLUE))
-                            .title("模拟定位位置")
-                            .snippet("lat: ${String.format("%.6f", loc.latitude)}, lng: ${String.format("%.6f", loc.longitude)}")
-                    )
+                    // 移除红色目标 marker，避免与原生蓝点重叠
+                    targetMarker?.remove()
+                    targetMarker = null
                 }
             } else {
-                // 停止 mock：恢复高德自带定位
+                // 停止 mock：恢复高德自带自动定位
                 val granted = ContextCompat.checkSelfPermission(
                     context, Manifest.permission.ACCESS_FINE_LOCATION
                 ) == PackageManager.PERMISSION_GRANTED
@@ -488,6 +494,34 @@ fun MapScreen(
                     TextButton(onClick = { showMockAppDialog = false }) { Text("取消") }
                 }
             )
+        }
+
+        // 注入中 loading 覆盖层
+        if (isLoading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.4f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = Color.White,
+                    shadowElevation = 8.dp
+                ) {
+                    Column(
+                        modifier = Modifier.padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        CircularProgressIndicator()
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            text = "正在设置虚拟定位...",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+            }
         }
     }
 }
