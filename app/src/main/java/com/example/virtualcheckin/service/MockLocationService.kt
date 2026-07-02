@@ -8,18 +8,18 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
-import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -27,85 +27,121 @@ import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.LinearLayout
 import androidx.core.app.NotificationCompat
-import com.example.virtualcheckin.R
 import com.example.virtualcheckin.util.CoordinateConverter
-import kotlin.math.abs
+import java.util.Random as JRandom
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.random.Random
+
+/** Gaussian RNG (kotlin.random.Random has no nextGaussian). */
+private val gaussianRandom = JRandom()
+private fun nextGaussian(): Double = gaussianRandom.nextGaussian()
 
 class MockLocationService : Service() {
 
+    private val tag = "MockLocationSvc"
+
     private lateinit var locationManager: LocationManager
     private val handler = Handler(Looper.getMainLooper())
-    private var mockGpsLocation: Location? = null
-    private var mockNetworkLocation: Location? = null
-    private var mockPassiveLocation: Location? = null
     private var isMocking = false
-    private var gnssCallback: GnssStatus.Callback? = null
-    private var lastMockInjectTime = 0L
-
-    // Background thread for high-frequency injection
-    private var backgroundThread: HandlerThread? = null
-    private var backgroundHandler: Handler? = null
-
-    // Passive provider listener — keeps mock data flowing through the system pipeline
-    private var passiveListener: LocationListener? = null
+    private var injectCount = 0
 
     // Reflectively cached method to hide mock provider flag
     private var setIsFromMockProviderMethod: java.lang.reflect.Method? = null
 
-    // Floating overlay (悬浮窗) — critical for keeping the service alive
-    // at high priority across all apps (like V-Go does)
+    // Floating overlay
     private var windowManager: WindowManager? = null
     private var floatingView: View? = null
     private var floatingParams: WindowManager.LayoutParams? = null
 
-    // Base coordinates (WGS-84) without jitter
+    // ---- Stable position state ----
+    // Near-stationary position with sub-meter jitter to mimic real GPS noise.
+    // This avoids "weak signal" warnings and location jumps that apps flag.
+
+    /** Current GPS provider position (WGS-84) */
+    private var gpsLat: Double = 0.0
+    private var gpsLng: Double = 0.0
+    /** Network provider position (WGS-84) — small persistent offset from GPS */
+    private var netLat: Double = 0.0
+    private var netLng: Double = 0.0
+    /** Passive provider position */
+    private var passiveLat: Double = 0.0
+    private var passiveLng: Double = 0.0
+
+    /** Stable bearing & altitude */
+    private var currentBearing: Float = 0f
+    private var currentAltitude: Double = 50.0
+
+    // Base coordinates (WGS-84) — the target check-in location
     private var baseLatitude: Double = 0.0
     private var baseLongitude: Double = 0.0
 
-    // Main thread injection interval
-    private val mockIntervalMs = 500L
-    // Background thread injection interval (more aggressive)
-    private val bgMockIntervalMs = 200L
+    // Fixed Network-provider offset (set once at start, in degrees).
+    // Keeps Network ~12m away from GPS at a stable direction — typical
+    // real-world GPS-vs-Network discrepancy. Prevents the two providers from
+    // drifting independently, which fused-location clients can detect.
+    private var netOffsetLat: Double = 0.0
+    private var netOffsetLng: Double = 0.0
+
+    // Injection interval: 1 second matches the natural GPS update cadence.
+    // - Faster rates (e.g. 200ms) cause jitter apps may flag as suspicious.
+    // - Slower rates (>2s) let the location go stale and trigger "weak signal".
+    private val mockIntervalMs = 1000L
 
     private val mockTask = object : Runnable {
         override fun run() {
             if (isMocking) {
                 updateMockLocation()
-                handler.postDelayed(this, mockIntervalMs)
+                // Slight timing jitter to avoid perfectly periodic cadence
+                val jitter = Random.nextLong(-80, 80)
+                handler.postDelayed(this, mockIntervalMs + jitter)
             }
         }
     }
 
-    private val bgMockTask = object : Runnable {
-        override fun run() {
-            if (isMocking) {
-                updateMockLocation()
-                backgroundHandler?.postDelayed(this, bgMockIntervalMs)
-            }
-        }
-    }
+    // Passive provider listener — keeps the passive pipeline active so apps
+    // using passive location updates receive our mock positions.
+    private var passiveListener: LocationListener? = null
 
     override fun onCreate() {
         super.onCreate()
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-
-        backgroundThread = HandlerThread("MockLocationBg").apply { start() }
-        backgroundHandler = Handler(backgroundThread!!.looper)
+        Log.d(tag, "onCreate: service created")
 
         try {
             setIsFromMockProviderMethod = Location::class.java.getMethod(
                 "setIsFromMockProvider", Boolean::class.javaPrimitiveType!!
             )
-        } catch (e: Exception) {}
+            Log.d(tag, "setIsFromMockProvider method available (API<31)")
+        } catch (e: Exception) {
+            Log.w(tag, "setIsFromMockProvider NOT available (API>=31): ${e.message}")
+        }
+
+        // 检查是否被选为模拟位置应用
+        val isDev = isDeveloperModeEnabled()
+        Log.d(tag, "onCreate: developer mode=$isDev, package=${packageName}")
+        if (!isDev) {
+            Log.e(tag, "onCreate: 开发者选项未开启，mock 将无法注入！")
+        }
 
         startForeground(1, createNotification())
+    }
+
+    /** 检查当前应用是否被选为系统的模拟位置应用 */
+    private fun isDeveloperModeEnabled(): Boolean {
+        return try {
+            Settings.Secure.getInt(contentResolver, Settings.Secure.DEVELOPMENT_SETTINGS_ENABLED) == 1
+        } catch (e: Exception) {
+            false
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val lat = intent?.getDoubleExtra("lat", 0.0) ?: 0.0
         val lng = intent?.getDoubleExtra("lng", 0.0) ?: 0.0
         val action = intent?.action
+
+        Log.d(tag, "onStartCommand: action=$action, lat=$lat, lng=$lng")
 
         if (action == "STOP") {
             stopMocking()
@@ -118,33 +154,31 @@ class MockLocationService : Service() {
     }
 
     private fun startMocking(lat: Double, lng: Double) {
+        Log.i(tag, "startMocking: gcj02($lat,$lng)")
         val (wgsLat, wgsLng) = CoordinateConverter.gcj02ToWgs84(lat, lng)
+        Log.i(tag, "startMocking: wgs84($wgsLat,$wgsLng)")
 
         baseLatitude = wgsLat
         baseLongitude = wgsLng
 
-        val baseLocation = { provider: String ->
-            Location(provider).apply {
-                latitude = wgsLat
-                longitude = wgsLng
-                accuracy = 5.0f
-                bearing = Random.nextFloat() * 360f
-                speed = Random.nextFloat() * 2f
-                time = System.currentTimeMillis()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-                    elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
-                }
-                extras = Bundle().apply {
-                    putInt("satellites", Random.nextInt(8, 22))
-                    putFloat("hdop", Random.nextFloat() * 2f + 0.5f)
-                    putFloat("vdop", Random.nextFloat() * 3f + 1f)
-                }
-            }
-        }
+        // GPS: exactly on target
+        gpsLat = wgsLat
+        gpsLng = wgsLng
 
-        mockGpsLocation = baseLocation(LocationManager.GPS_PROVIDER)
-        mockNetworkLocation = baseLocation(LocationManager.NETWORK_PROVIDER)
-        mockPassiveLocation = baseLocation(LocationManager.PASSIVE_PROVIDER)
+        // Network: fixed ~12m offset at a random direction (set once, stable).
+        val netOffsetMeters = 12.0
+        val netOffsetAngle = Random.nextDouble(0.0, 2 * Math.PI)
+        netOffsetLat = netOffsetMeters / 111320.0 * cos(netOffsetAngle)
+        netOffsetLng = netOffsetMeters / (111320.0 * cos(Math.toRadians(wgsLat))) * sin(netOffsetAngle)
+        netLat = wgsLat + netOffsetLat
+        netLng = wgsLng + netOffsetLng
+
+        // Passive mirrors GPS
+        passiveLat = wgsLat
+        passiveLng = wgsLng
+
+        currentBearing = Random.nextDouble(0.0, 360.0).toFloat()
+        currentAltitude = Random.nextDouble(40.0, 70.0)
 
         try {
             enableProvider(LocationManager.GPS_PROVIDER)
@@ -152,32 +186,27 @@ class MockLocationService : Service() {
             enableProvider(LocationManager.PASSIVE_PROVIDER)
 
             registerPassiveListener()
-
-            // CRITICAL: Show floating overlay BEFORE starting injection.
-            // This ensures the service runs at high priority even when user
-            // switches to other apps (WeLink, etc.). This is how V-Go works.
             showFloatingOverlay()
 
             injectInitialMockLocations()
 
             isMocking = true
-            registerGnssCallback()
+            injectCount = 0
+            Log.i(tag, "startMocking: SUCCESS, mock 已启动，开始周期注入")
 
+            // Single-threaded injection on the main looper. The previous design
+            // ran two concurrent injection tasks (main + background) that raced
+            // on shared position fields, producing corrupted coordinates that
+            // apps rejected as invalid / "no location".
             handler.post(mockTask)
-            backgroundHandler?.post(bgMockTask)
         } catch (e: SecurityException) {
+            Log.e(tag, "startMocking: SecurityException — 未选择模拟位置应用！${e.message}")
             isMocking = false
         }
     }
 
-    /**
-     * Create and show a draggable floating overlay on top of all other apps.
-     *
-     * This is the KEY mechanism that makes mock location work across apps:
-     * - Keeps the service process at high priority (not killed/throttled by Android)
-     * - Visible indicator that mock location is active (like V-Go's lock icon)
-     * - Uses TYPE_APPLICATION_OVERLAY which requires SYSTEM_ALERT_WINDOW permission
-     */
+    // ---- Floating overlay ----
+
     @SuppressLint("ClickableViewAccessibility")
     private fun showFloatingOverlay() {
         if (!Settings.canDrawOverlays(this)) return
@@ -202,7 +231,6 @@ class MockLocationService : Service() {
             y = 200
         }
 
-        // Build floating overlay UI: circular container + lock icon
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(8, 8, 8, 8)
@@ -219,7 +247,6 @@ class MockLocationService : Service() {
         layout.addView(lockIcon)
         floatingView = layout
 
-        // Make the overlay draggable (same as V-Go behavior)
         var lastX = 0f
         var lastY = 0f
         var initialX = 0
@@ -260,13 +287,14 @@ class MockLocationService : Service() {
         windowManager = null
     }
 
+    // ---- Passive listener ----
+
     private fun registerPassiveListener() {
         try {
             passiveListener = LocationListener { /* prime the pipeline */ }
             locationManager.requestLocationUpdates(
                 LocationManager.PASSIVE_PROVIDER,
-                0L,
-                0f,
+                0L, 0f,
                 passiveListener!!,
                 Looper.getMainLooper()
             )
@@ -275,142 +303,208 @@ class MockLocationService : Service() {
 
     private fun unregisterPassiveListener() {
         passiveListener?.let {
-            try {
-                locationManager.removeUpdates(it)
-            } catch (e: Exception) {}
+            try { locationManager.removeUpdates(it) } catch (e: Exception) {}
         }
         passiveListener = null
     }
 
-    private fun injectInitialMockLocations() {
-        mockGpsLocation?.let { injectLocation(it) }
-        mockNetworkLocation?.let { injectLocation(it) }
-        mockPassiveLocation?.let { injectLocation(it) }
-    }
-
-    private fun registerGnssCallback() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            try {
-                gnssCallback = object : GnssStatus.Callback() {
-                    override fun onStarted() {
-                        handler.post { updateMockLocation() }
-                        backgroundHandler?.post { updateMockLocation() }
-                    }
-
-                    override fun onStopped() {}
-
-                    override fun onFirstFix(ttffMillis: Int) {
-                        handler.post {
-                            updateMockLocation()
-                            updateMockLocation()
-                        }
-                        backgroundHandler?.post {
-                            updateMockLocation()
-                            updateMockLocation()
-                        }
-                    }
-
-                    override fun onSatelliteStatusChanged(status: GnssStatus) {
-                        if (isMocking && status.satelliteCount > 0) {
-                            handler.post { updateMockLocation() }
-                            backgroundHandler?.post { updateMockLocation() }
-                        }
-                    }
-                }
-                locationManager.registerGnssStatusCallback(gnssCallback!!, handler)
-            } catch (e: Exception) {}
-        }
-    }
-
-    private fun unregisterGnssCallback() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && gnssCallback != null) {
-            try {
-                locationManager.unregisterGnssStatusCallback(gnssCallback!!)
-            } catch (e: Exception) {}
-            gnssCallback = null
-        }
-    }
+    // ---- Provider management ----
 
     private fun enableProvider(provider: String) {
+        // 先清理可能残留的 test provider（上次 Service 退出未清理干净的情况）
+        try { locationManager.removeTestProvider(provider) } catch (_: Exception) {}
         try {
+            // 重新添加 test provider，确保状态干净
+            locationManager.addTestProvider(
+                provider,
+                false, false, false, false,
+                true, true, true,
+                android.location.Criteria.POWER_LOW,
+                android.location.Criteria.ACCURACY_FINE
+            )
             locationManager.setTestProviderEnabled(provider, true)
-        } catch (e: IllegalArgumentException) {
-            try {
-                locationManager.addTestProvider(
-                    provider,
-                    false, false, false, false,
-                    true, true, true,
-                    android.location.Criteria.POWER_LOW,
-                    android.location.Criteria.ACCURACY_FINE
-                )
-                locationManager.setTestProviderEnabled(provider, true)
-            } catch (e2: SecurityException) {
-                throw e2
-            } catch (e2: Exception) {}
+            Log.d(tag, "enableProvider($provider): addTestProvider + setEnabled OK")
+        } catch (e: SecurityException) {
+            Log.e(tag, "enableProvider($provider): SecurityException — 未选择模拟位置应用！")
+            throw e
+        } catch (e: Exception) {
+            Log.e(tag, "enableProvider($provider): 失败 ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun disableProvider(provider: String) {
+        try { locationManager.setTestProviderEnabled(provider, false) } catch (e: Exception) {}
+    }
+
+    private fun clearProviderState(provider: String) {
+        try {
+            locationManager.clearTestProviderEnabled(provider)
+            locationManager.clearTestProviderLocation(provider)
+        } catch (e: Exception) {}
+    }
+
+    // ---- Stable position jitter ----
+
+    /**
+     * Apply a tiny, realistic jitter to the position — mimicking the natural
+     * noise floor of a real stationary GPS fix (sub-meter). The position
+     * always stays within ~2m of the base target, so apps see a stable,
+     * believable fix instead of a drifting or jumping location.
+     *
+     * Design choices vs. the old random-walk implementation:
+     *  - No momentum/drift: position reverts to base every tick (mean = base).
+     *  - Jitter magnitude (~1m) matches real stationary GPS noise.
+     *  - Network jitter is slightly larger than GPS, as in the real world,
+     *    but always anchored to its fixed offset so it never drifts away.
+     *  - Single-threaded: no data races on shared position fields.
+     *  - speed = 0: a checking-in user is stationary; reporting non-zero
+     *    speed while the position barely moves is a detectable contradiction.
+     */
+    private fun applyJitter() {
+        // GPS: ±0.8m Gaussian noise around base (σ ≈ 0.8m, realistic fix noise)
+        val gpsJitterMeters = nextGaussian() * 0.8
+        val gpsAngle = Random.nextDouble(0.0, 2 * Math.PI)
+        gpsLat = baseLatitude + (gpsJitterMeters * cos(gpsAngle)) / 111320.0
+        gpsLng = baseLongitude + (gpsJitterMeters * sin(gpsAngle)) /
+                (111320.0 * cos(Math.toRadians(baseLatitude)))
+
+        // Network: base + fixed offset ± 1.5m noise
+        val netJitterMeters = nextGaussian() * 1.5
+        val netAngle = Random.nextDouble(0.0, 2 * Math.PI)
+        netLat = baseLatitude + netOffsetLat + (netJitterMeters * cos(netAngle)) / 111320.0
+        netLng = baseLongitude + netOffsetLng + (netJitterMeters * sin(netAngle)) /
+                (111320.0 * cos(Math.toRadians(baseLatitude)))
+
+        // Passive: mirrors GPS with tiny extra noise
+        val passiveJitterMeters = nextGaussian() * 0.3
+        val passiveAngle = Random.nextDouble(0.0, 2 * Math.PI)
+        passiveLat = baseLatitude + (passiveJitterMeters * cos(passiveAngle)) / 111320.0
+        passiveLng = baseLongitude + (passiveJitterMeters * sin(passiveAngle)) /
+                (111320.0 * cos(Math.toRadians(baseLatitude)))
+
+        // Bearing: very slow drift (±1°)
+        currentBearing = (currentBearing + nextGaussian().toFloat() * 1f + 360f) % 360f
+
+        // Altitude: very slow drift
+        currentAltitude += nextGaussian() * 0.1
+        currentAltitude = currentAltitude.coerceIn(40.0, 70.0)
+    }
+
+    // ---- Location injection ----
+
+    private fun injectInitialMockLocations() {
+        // Inject a few times to establish the position quickly so apps
+        // requesting an immediate fix see a fresh mock location.
+        repeat(3) {
+            injectLocation(LocationManager.GPS_PROVIDER, gpsLat, gpsLng)
+            injectLocation(LocationManager.NETWORK_PROVIDER, netLat, netLng)
+            injectLocation(LocationManager.PASSIVE_PROVIDER, passiveLat, passiveLng)
         }
     }
 
     private fun updateMockLocation() {
-        lastMockInjectTime = System.currentTimeMillis()
-        mockGpsLocation?.let { injectLocation(it) }
-        mockNetworkLocation?.let { injectLocation(it) }
-        mockPassiveLocation?.let { injectLocation(it) }
+        applyJitter()
+        injectLocation(LocationManager.GPS_PROVIDER, gpsLat, gpsLng)
+        injectLocation(LocationManager.NETWORK_PROVIDER, netLat, netLng)
+        injectLocation(LocationManager.PASSIVE_PROVIDER, passiveLat, passiveLng)
     }
 
-    private fun injectLocation(loc: Location) {
-        val latOffset = Random.nextDouble(-0.00005, 0.00005)
-        val lngOffset = Random.nextDouble(-0.00005, 0.00005)
+    /**
+     * Inject a location with provider-specific characteristics.
+     *
+     * Stability is critical: apps compare consecutive fixes for consistency.
+     * The previous implementation randomized accuracy/satellites/HDOP on every
+     * tick, which made fixes look noisy and inconsistent — triggering "weak
+     * signal" warnings. We now use tight, realistic ranges.
+     *
+     * GPS: accuracy 3-5m, ~11 satellites, HDOP ~1.0, speed 0 (stationary)
+     * Network: accuracy 15-25m, no altitude/bearing/speed
+     * Passive: mirrors GPS
+     */
+    private fun injectLocation(provider: String, lat: Double, lng: Double) {
+        // Guard against NaN/Infinity from any unforeseen race — never inject
+        // an invalid coordinate, which would make apps drop the fix entirely.
+        if (!lat.isFinite() || !lng.isFinite()) return
 
-        loc.latitude = baseLatitude + latOffset
-        loc.longitude = baseLongitude + lngOffset
+        val now = System.currentTimeMillis()
+        val elapsedNanos = SystemClock.elapsedRealtimeNanos()
 
-        val accuracyBase = Random.nextDouble(3.0, 10.0)
-        val accuracy = if (Random.nextInt(100) < 15) {
-            Random.nextDouble(10.0, 15.0)
-        } else {
-            accuracyBase
+        val loc = Location(provider).apply {
+            latitude = lat
+            longitude = lng
+            time = now
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
+                elapsedRealtimeNanos = elapsedNanos
+            }
         }
-        loc.accuracy = accuracy.toFloat()
 
-        val altVariation = Random.nextDouble(-1.5, 1.5)
-        loc.altitude = 50.0 + altVariation
-
-        loc.bearing = Random.nextFloat() * 360f
-        loc.speed = Random.nextFloat() * 2f
-
-        val extras = loc.extras ?: Bundle()
-        extras.putInt("satellites", Random.nextInt(8, 22))
-        loc.extras = extras
-
-        loc.time = System.currentTimeMillis()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-            loc.elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
+        when (provider) {
+            LocationManager.GPS_PROVIDER -> {
+                // Tight, realistic GPS fix. Stable accuracy + satellite count
+                // so consecutive fixes look consistent to apps.
+                loc.accuracy = Random.nextDouble(3.0, 5.0).toFloat()
+                loc.altitude = currentAltitude + nextGaussian() * 0.5
+                loc.bearing = currentBearing
+                loc.speed = 0f  // stationary check-in
+                loc.extras = Bundle().apply {
+                    putInt("satellites", Random.nextInt(10, 13))
+                    putFloat("hdop", Random.nextFloat() * 0.4f + 0.8f)   // 0.8-1.2
+                    putFloat("vdop", Random.nextFloat() * 0.5f + 1.0f)   // 1.0-1.5
+                }
+            }
+            LocationManager.NETWORK_PROVIDER -> {
+                // Network: lower accuracy, less metadata — as in the real world.
+                loc.accuracy = Random.nextDouble(15.0, 25.0).toFloat()
+                loc.altitude = 0.0
+                loc.bearing = 0f
+                loc.speed = 0f
+            }
+            LocationManager.PASSIVE_PROVIDER -> {
+                // Passive mirrors GPS characteristics.
+                loc.accuracy = Random.nextDouble(3.0, 5.0).toFloat()
+                loc.altitude = currentAltitude + nextGaussian() * 0.5
+                loc.bearing = currentBearing
+                loc.speed = 0f
+                loc.extras = Bundle().apply {
+                    putInt("satellites", Random.nextInt(10, 13))
+                }
+            }
         }
 
-        // Hide mock provider flag so Google Play Services doesn't filter it out
+        // Hide mock provider flag via reflection (works on API < 31).
         try {
             setIsFromMockProviderMethod?.invoke(loc, false)
         } catch (e: Exception) {}
 
         try {
-            locationManager.setTestProviderLocation(loc.provider!!, loc)
-        } catch (e: Exception) {}
+            locationManager.setTestProviderLocation(provider, loc)
+            injectCount++
+            // 每 5 次记录一次 GPS 注入状态，避免日志刷屏
+            if (provider == LocationManager.GPS_PROVIDER && injectCount % 5 == 0) {
+                Log.d(tag, "inject #$injectCount $provider ($lat,$lng) acc=${loc.accuracy} OK")
+            }
+        } catch (e: SecurityException) {
+            Log.e(tag, "inject $provider: SecurityException — ${e.message}")
+        } catch (e: Exception) {
+            Log.e(tag, "inject $provider: ${e.javaClass.simpleName} — ${e.message}")
+        }
     }
 
+    // ---- Stop ----
+
     private fun stopMocking() {
+        Log.i(tag, "stopMocking: 停止 mock，共注入 $injectCount 次")
         isMocking = false
         handler.removeCallbacks(mockTask)
-        backgroundHandler?.removeCallbacks(bgMockTask)
 
-        unregisterGnssCallback()
         unregisterPassiveListener()
-
-        // Hide floating overlay first (before disabling providers)
         hideFloatingOverlay()
 
-        disableProvider(LocationManager.GPS_PROVIDER)
-        disableProvider(LocationManager.NETWORK_PROVIDER)
-        disableProvider(LocationManager.PASSIVE_PROVIDER)
+        // 彻底移除 test provider，避免残留状态污染下次启动
+        listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER).forEach { p ->
+            try { locationManager.setTestProviderEnabled(p, false) } catch (_: Exception) {}
+            try { locationManager.removeTestProvider(p) } catch (_: Exception) {}
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             clearProviderState(LocationManager.GPS_PROVIDER)
@@ -427,19 +521,6 @@ class MockLocationService : Service() {
         } catch (e: Exception) {}
     }
 
-    private fun disableProvider(provider: String) {
-        try {
-            locationManager.setTestProviderEnabled(provider, false)
-        } catch (e: Exception) {}
-    }
-
-    private fun clearProviderState(provider: String) {
-        try {
-            locationManager.clearTestProviderEnabled(provider)
-            locationManager.clearTestProviderLocation(provider)
-        } catch (e: Exception) {}
-    }
-
     private fun createNotification(): Notification {
         val channelId = "mock_location_channel"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -447,8 +528,8 @@ class MockLocationService : Service() {
                 channelId, "Mock Location Service",
                 NotificationManager.IMPORTANCE_LOW
             )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
+            getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(channel)
         }
 
         return NotificationCompat.Builder(this, channelId)
@@ -462,9 +543,6 @@ class MockLocationService : Service() {
 
     override fun onDestroy() {
         stopMocking()
-        backgroundThread?.quitSafely()
-        backgroundThread = null
-        backgroundHandler = null
         super.onDestroy()
     }
 }

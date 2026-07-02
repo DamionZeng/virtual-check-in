@@ -83,7 +83,6 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
         getByName("debug") {
-            // Optional: Enable obfuscation in debug to test it, but usually false for faster builds
             isMinifyEnabled = false
             manifestPlaceholders["AMAP_KEY"] = amapKey
         }

@@ -24,8 +24,12 @@ import dagger.hilt.android.HiltAndroidApp
 class VirtualCheckIn : Application() {
     override fun onCreate() {
         super.onCreate()
-        // Initialize AMap SDK Privacy Settings
-        MapsInitializer.updatePrivacyShow(this, true, true)
-        MapsInitializer.updatePrivacyAgree(this, true)
+        // 初始化高德 SDK 隐私设置，加 try-catch 防止部分设备上崩溃
+        try {
+            MapsInitializer.updatePrivacyShow(this, true, true)
+            MapsInitializer.updatePrivacyAgree(this, true)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
     }
 }
